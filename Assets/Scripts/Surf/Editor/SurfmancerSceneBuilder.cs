@@ -25,6 +25,9 @@ namespace Surfmancer.EditorTools
 
         const int WaterLayer = 4;
         const int PlayerLayer = 2; // Ignore Raycast
+        const string ModelPath = "Assets/Model/Idle.fbx";
+        const string ModelTexturePath = "Assets/Model/texture.png";
+        const string AnimDir = GenRoot + "/Animation";
 
         class Mats
         {
@@ -647,6 +650,73 @@ namespace Surfmancer.EditorTools
             return pose;
         }
 
+        /// <summary>
+        /// Instances the rigged character (Assets/Model/Idle.fbx, Humanoid, looping Idle clip) under the visual root,
+        /// feet on the capsule base, textured with Assets/Model/texture.png. The Idle clip plays through an Animator
+        /// and HumanoidSlidePose layers the sliding stance on top. Returns null if the model is missing.
+        /// </summary>
+        static HumanoidSlidePose BuildModel(Transform visual, out Transform beamOrigin)
+        {
+            beamOrigin = null;
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(ModelPath);
+            if (prefab == null) return null;
+
+            var model = (GameObject)PrefabUtility.InstantiatePrefab(prefab);
+            model.name = "Model";
+            model.transform.SetParent(visual, false);
+            model.transform.localPosition = new Vector3(0f, -0.9f, 0f); // capsule is 1.8 tall, centred on the root
+            model.transform.localRotation = Quaternion.identity;
+            foreach (var t in model.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = PlayerLayer;
+
+            var mat = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+            mat.SetTexture("_BaseMap", AssetDatabase.LoadAssetAtPath<Texture2D>(ModelTexturePath));
+            mat.SetColor("_BaseColor", Color.white);
+            mat.SetFloat("_Smoothness", 0.25f);
+            mat = SaveMat(mat, "Surfer_Model");
+            foreach (var r in model.GetComponentsInChildren<Renderer>(true))
+            {
+                var shared = r.sharedMaterials;
+                for (int i = 0; i < shared.Length; i++) shared[i] = mat;
+                r.sharedMaterials = shared;
+                if (r is SkinnedMeshRenderer smr) smr.updateWhenOffscreen = true; // bounds follow the crouch/lean
+            }
+
+            var animator = model.GetComponent<Animator>();
+            if (animator == null) animator = model.AddComponent<Animator>();
+            animator.applyRootMotion = false;
+            animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            animator.runtimeAnimatorController = BuildIdleController();
+
+            var pose = model.AddComponent<HumanoidSlidePose>();
+
+            var hand = animator.GetBoneTransform(HumanBodyBones.RightHand);
+            if (hand != null)
+            {
+                beamOrigin = new GameObject("BeamOrigin").transform;
+                beamOrigin.SetParent(hand, false);
+                beamOrigin.localPosition = new Vector3(0f, 0.08f, 0f);
+                beamOrigin.gameObject.layer = PlayerLayer;
+            }
+            else beamOrigin = Bone("BeamOrigin", visual, new Vector3(0.25f, 0.1f, 0.3f));
+            return pose;
+        }
+
+        static RuntimeAnimatorController BuildIdleController()
+        {
+            EnsureFolder(GenRoot, "Animation");
+            AnimationClip idle = null;
+            foreach (var o in AssetDatabase.LoadAllAssetsAtPath(ModelPath))
+                if (o is AnimationClip c && !c.name.StartsWith("__preview__")) { idle = c; break; }
+
+            string path = $"{AnimDir}/Surfer.controller";
+            AssetDatabase.DeleteAsset(path);
+            var controller = UnityEditor.Animations.AnimatorController.CreateAnimatorControllerAtPath(path);
+            var state = controller.layers[0].stateMachine.AddState("Idle");
+            state.motion = idle;
+            controller.layers[0].stateMachine.defaultState = state;
+            return controller;
+        }
+
         static SurferController BuildSurfer(Mats mats, Transform spawn, out IceTrackBuilder builder, out Transform beamOrigin)
         {
             var go = new GameObject("Surfer");
@@ -667,11 +737,11 @@ namespace Surfmancer.EditorTools
 
             var visual = new GameObject("Visual").transform;
             visual.SetParent(go.transform, false);
-            var rig = BuildFigure(mats, visual, out beamOrigin);
-
             var surfer = go.AddComponent<SurferController>();
             surfer.visual = visual;
-            rig.surfer = surfer;
+            var model = BuildModel(visual, out beamOrigin);
+            if (model != null) model.surfer = surfer;
+            else BuildFigure(mats, visual, out beamOrigin).surfer = surfer; // fallback: primitive figure
             builder = go.AddComponent<IceTrackBuilder>();
             builder.surfer = surfer;
             builder.trackMaterial = mats.ice;
